@@ -2004,6 +2004,76 @@ function initBackup() {
   });
 }
 
+/* Workspace roots */
+async function loadWorkspaceRoots() {
+  const input = el('adm-workspaceRootsInput');
+  const msg = el('adm-workspaceRootsMsg');
+  if (!input) return;
+  try {
+    const res = await fetch('/api/auth/settings', { credentials: 'same-origin' });
+    const settings = await res.json();
+    const roots = Array.isArray(settings.tool_path_workspace_roots)
+      ? settings.tool_path_workspace_roots
+      : [];
+    input.value = roots.join('\n');
+    if (msg) msg.textContent = roots.length ? `${roots.length} workspace root(s) configured.` : 'No workspace roots configured.';
+    if (msg) msg.className = '';
+  } catch (e) {
+    if (msg) { msg.textContent = 'Failed to load workspace roots'; msg.className = 'admin-error'; }
+  }
+}
+
+function initWorkspaceRoots() {
+  const input = el('adm-workspaceRootsInput');
+  const saveBtn = el('adm-workspaceRootsSaveBtn');
+  const reloadBtn = el('adm-workspaceRootsReloadBtn');
+  const msg = el('adm-workspaceRootsMsg');
+  if (!input || !saveBtn || !reloadBtn || saveBtn.dataset.bound === '1') return;
+
+  saveBtn.dataset.bound = '1';
+
+  const _setMsg = (text, ok) => {
+    if (!msg) return;
+    msg.textContent = text;
+    msg.className = ok === undefined ? '' : (ok ? 'admin-success' : 'admin-error');
+  };
+
+  saveBtn.addEventListener('click', async () => {
+    const roots = input.value
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+    saveBtn.disabled = true;
+    _setMsg('Saving...', undefined);
+    try {
+      const res = await fetch('/api/auth/settings', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool_path_workspace_roots: roots }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        _setMsg(data.detail || 'Failed to save workspace roots', false);
+        return;
+      }
+      const saved = Array.isArray(data.tool_path_workspace_roots) ? data.tool_path_workspace_roots : roots;
+      input.value = saved.join('\n');
+      _setMsg(saved.length ? `Saved ${saved.length} workspace root(s).` : 'Workspace roots cleared.', true);
+    } catch (e) {
+      _setMsg('Request failed: ' + e.message, false);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  reloadBtn.addEventListener('click', () => {
+    loadWorkspaceRoots();
+  });
+
+  loadWorkspaceRoots();
+}
+
 /* ── Danger Zone ── */
 function initDangerZone() {
   // Per-category Danger Zone wipes. Each button declares its target
@@ -2044,7 +2114,7 @@ function initDangerZone() {
    ═══════════════════════════════════════════ */
 function initAll() {
   modalEl = el('settings-modal');
-  const inits = [initSignupToggle, initAddUser, initEndpointForm, initMcpForm, initCalDAV, initBackup, initDangerZone, () => settingsModule.initIntegrations()];
+  const inits = [initSignupToggle, initAddUser, initEndpointForm, initMcpForm, initCalDAV, initWorkspaceRoots, initBackup, initDangerZone, () => settingsModule.initIntegrations()];
   for (const fn of inits) {
     try { fn(); } catch (e) { console.error('Admin init error in', fn.name || 'anonymous', e); }
   }
@@ -2057,6 +2127,7 @@ function refreshAll() {
   loadEndpoints();
   loadBuiltinTools();
   loadMcpServers();
+  loadWorkspaceRoots();
 }
 
 /* ═══════════════════════════════════════════

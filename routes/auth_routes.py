@@ -16,6 +16,7 @@ from src.settings import (
     load_features as _load_features,
     save_features as _save_features,
     DEFAULT_SETTINGS,
+    validate_settings_patch,
 )
 from src.integrations import (
     load_integrations,
@@ -418,10 +419,15 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
         if not user or not auth_manager.is_admin(user):
             raise HTTPException(403, "Admin only")
         body = await request.json()
+        try:
+            validated = validate_settings_patch({
+                key: body[key] for key in DEFAULT_SETTINGS if key in body
+            })
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
         current = _load_settings()
-        for key in DEFAULT_SETTINGS:
-            if key in body:
-                current[key] = body[key]
+        for key, value in validated.items():
+            current[key] = value
         _save_settings(current)
         return current
 

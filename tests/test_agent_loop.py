@@ -38,6 +38,10 @@ try:
         _detect_admin_intent,
         _compute_final_metrics,
         _append_tool_results,
+        _assemble_prompt,
+        _dedupe_tool_blocks,
+        _build_raw_tool_passthrough,
+        _parse_raw_output_request,
     )
     _IMPORTED_AGENT_LOOP = sys.modules.get("src.agent_loop")
 finally:
@@ -55,6 +59,12 @@ def test_import_stubs_do_not_leak_into_later_tests():
     assert leaked == []
     if _PREEXISTING_AGENT_LOOP is None:
         assert sys.modules.get("src.agent_loop") is not _IMPORTED_AGENT_LOOP
+
+
+class _Block:
+    def __init__(self, tool_type: str, content: str):
+        self.tool_type = tool_type
+        self.content = content
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +382,85 @@ class TestAppendToolResultsThoughtSignature:
         )
         # No empty/None extra_content leaks onto non-Gemini tool calls.
         assert "extra_content" not in messages[0]["tool_calls"][0]
+
+
+class TestToolDedupAndAvailability:
+    def test_duplicate_bash_block_is_kept_once(self):
+        blocks = [
+            _Block("bash", "echo TEST123"),
+            _Block("bash", "echo TEST123"),
+        ]
+        deduped = _dedupe_tool_blocks(blocks, round_num=1)
+        assert len(deduped) == 1
+        assert deduped[0].tool_type == "bash"
+        assert deduped[0].content == "echo TEST123"
+
+    def test_duplicate_read_file_block_is_kept_once(self):
+        blocks = [
+            _Block("read_file", "package.json"),
+            _Block("read_file", "package.json"),
+        ]
+        deduped = _dedupe_tool_blocks(blocks, round_num=1)
+        assert len(deduped) == 1
+        assert deduped[0].tool_type == "read_file"
+        assert deduped[0].content == "package.json"
+
+    def test_distinct_tool_calls_are_not_collapsed(self):
+        blocks = [
+            _Block("bash", "echo TEST123"),
+            _Block("bash", "echo TEST456"),
+            _Block("read_file", "package.json"),
+        ]
+        deduped = _dedupe_tool_blocks(blocks, round_num=1)
+        assert [(b.tool_type, b.content) for b in deduped] == [
+            ("bash", "echo TEST123"),
+            ("bash", "echo TEST456"),
+            ("read_file", "package.json"),
+        ]
+
+    def test_prompt_makes_enabled_and_disabled_tools_explicit(self):
+        prompt = _assemble_prompt(
+            {"bash", "read_file", "web_search"},
+            disabled_tools={"bash"},
+            compact=True,
+        )
+        assert "Enabled tools this turn: read_file, web_search" in prompt
+        assert "Disabled tools this turn: bash" in prompt
+        assert "say that plainly instead of claiming you never had tool access" in prompt
+
+
+class TestRawToolPassthrough:
+    def test_detects_explicit_raw_output_request_and_line_limit(self):
+        request = _parse_raw_output_request(
+            "Use read_file.\nRead: package.json\nReturn only first 30 lines.\nDo not explain.\nDo not repeat."
+        )
+        assert request == {"raw_only": True, "line_limit": 30}
+
+    def test_successful_read_file_passthrough_returns_only_current_output(self):
+        lines = "\n".join(f"line {i}" for i in range(1, 41))
+        text = _build_raw_tool_passthrough(
+            "Use read_file.\nRead: package.json\nReturn only first 30 lines.\nDo not explain.\nDo not repeat.",
+            [(_Block("read_file", "package.json"), {"output": lines, "exit_code": 0})],
+        )
+        expected = "\n".join(f"line {i}" for i in range(1, 31))
+        assert text == expected
+        assert "outside the allowed roots" not in text
+
+    def test_failed_tool_state_cannot_leak_into_later_successful_passthrough(self):
+        text = _build_raw_tool_passthrough(
+            "Use read_file.\nRead: package.json\nReturn only raw output.\nDo not explain.\nDo not repeat.",
+            [(_Block("read_file", "package.json"), {"output": '{\n  \"name\": \"salixodysseus\"\n}', "exit_code": 0})],
+        )
+        assert text == '{\n  "name": "salixodysseus"\n}'
+        assert "outside the allowed roots" not in text
+        assert "create_document" not in text
+
+    def test_document_tools_do_not_use_raw_passthrough(self):
+        text = _build_raw_tool_passthrough(
+            "Return only raw output. Do not explain. Do not repeat.",
+            [(_Block("create_document", "Title\ntext\nbody"), {"action": "create", "doc_id": "1"})],
+        )
+        assert text is None
 
 
 # ---------------------------------------------------------------------------

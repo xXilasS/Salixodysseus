@@ -12,6 +12,7 @@ import collections
 import json
 import logging
 import os
+import re
 import sys
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
@@ -44,7 +45,7 @@ _SENSITIVE_BASENAMES: set[str] = {
     ".bashrc", ".bash_profile", ".bash_logout",
     ".zshrc", ".zprofile", ".zshenv",
     ".profile", ".tcshrc", ".cshrc",
-    ".env", ".netrc",
+    ".env", ".envrc", ".netrc",
 }
 
 _SENSITIVE_FILE_PATTERNS: tuple[str, ...] = (
@@ -52,12 +53,16 @@ _SENSITIVE_FILE_PATTERNS: tuple[str, ...] = (
     "known_hosts",
 )
 
+_SENSITIVE_BASENAME_PREFIXES: tuple[str, ...] = (
+    ".env.",
+)
+
 
 def _is_sensitive_path(resolved: str) -> bool:
     """Return True if *resolved* falls under a sensitive directory or
     matches a sensitive filename — regardless of what root it sits under.
     """
-    parts = resolved.split(os.sep)
+    parts = [part for part in re.split(r"[\\/]+", resolved) if part]
     filenames: set[str] = {parts[-1]} if parts else set()
 
     # Check if any path component is a sensitive directory.
@@ -70,13 +75,38 @@ def _is_sensitive_path(resolved: str) -> bool:
         if pat in filenames:
             return True
 
+    for name in filenames:
+        lowered = name.lower()
+        for prefix in _SENSITIVE_BASENAME_PREFIXES:
+            if lowered.startswith(prefix):
+                return True
+
     return False
+
+
+def _configured_tool_roots(setting_name: str) -> list[str]:
+    """Load validated configured roots from a settings key."""
+    try:
+        from src.settings import get_setting, normalize_tool_root_list
+        configured = get_setting(setting_name)
+    except Exception:
+        return []
+
+    try:
+        return normalize_tool_root_list(
+            configured,
+            setting_name=setting_name,
+            reject_overbroad=(setting_name == "tool_path_workspace_roots"),
+        )
+    except ValueError as exc:
+        logger.warning("Ignoring invalid %s setting: %s", setting_name, exc)
+        return []
 
 
 def _tool_path_roots() -> list[str]:
     """Return the list of directory roots that read_file / write_file
-    may touch. Default: project data/ + system temp dirs. Extra roots
-    are loaded from the ``tool_path_extra_roots`` setting.
+    may touch. Default: project data/ + system temp dirs. Explicit
+    workspace roots and extra roots are loaded from settings.
     """
     roots: list[str] = []
 
@@ -94,18 +124,15 @@ def _tool_path_roots() -> list[str]:
         pass
 
     # $TMPDIR — per-user temp root on macOS (e.g. /var/folders/.../T/).
-    tmpdir = os.environ.get("TMPDIR")
-    if tmpdir:
-        roots.append(tmpdir)
+    for env_name in ("TMPDIR", "TEMP", "TMP"):
+        tmpdir = os.environ.get(env_name)
+        if tmpdir:
+            roots.append(tmpdir)
+
+    roots.extend(_configured_tool_roots("tool_path_workspace_roots"))
 
     # Opt-in extra roots from settings.
-    try:
-        from src.settings import get_setting
-        extra = get_setting("tool_path_extra_roots")
-        if isinstance(extra, list):
-            roots.extend(str(r) for r in extra if r)
-    except Exception:
-        pass
+    roots.extend(_configured_tool_roots("tool_path_extra_roots"))
 
     # Deduplicate; resolve symlinks so containment is unambiguous.
     seen: set[str] = set()

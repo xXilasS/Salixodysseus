@@ -134,6 +134,12 @@ def test_blocks_env_file():
         _resolve_tool_path("~/.env")
 
 
+def test_blocks_env_variant_file():
+    from src.tool_execution import _resolve_tool_path
+    with pytest.raises(ValueError, match="sensitive directory"):
+        _resolve_tool_path("~/.env.local")
+
+
 def test_blocks_netrc():
     from src.tool_execution import _resolve_tool_path
     with pytest.raises(ValueError, match="sensitive directory"):
@@ -194,6 +200,66 @@ def test_extra_root_still_blocks_sensitive(tmp_path):
     with patch("src.settings.get_setting", return_value=[home]):
         with pytest.raises(ValueError, match="sensitive directory"):
             _resolve_tool_path("~/.ssh/authorized_keys")
+
+
+def test_workspace_roots_opt_in(tmp_path):
+    """Workspace roots should allow project files without granting broad disk access."""
+    from src.tool_execution import _resolve_tool_path
+    workspace = tmp_path / "SalixTechnologies"
+    repo = workspace / "Salixodysseus"
+    repo.mkdir(parents=True)
+    target = repo / "package.json"
+    target.write_text('{"name":"ok"}')
+
+    def _get_setting(name):
+        if name == "tool_path_workspace_roots":
+            return [str(workspace)]
+        if name == "tool_path_extra_roots":
+            return []
+        return []
+
+    with patch("src.settings.get_setting", side_effect=_get_setting):
+        resolved = _resolve_tool_path(str(target))
+        assert resolved == os.path.realpath(str(target))
+
+
+def test_workspace_roots_still_block_env_variants(tmp_path):
+    """Workspace roots must not expose .env* files inside the repo."""
+    from src.tool_execution import _resolve_tool_path
+    workspace = tmp_path / "SalixTechnologies"
+    repo = workspace / "Salixodysseus"
+    repo.mkdir(parents=True)
+    target = repo / ".env.local"
+    target.write_text("SECRET=1")
+
+    def _get_setting(name):
+        if name == "tool_path_workspace_roots":
+            return [str(workspace)]
+        if name == "tool_path_extra_roots":
+            return []
+        return []
+
+    with patch("src.settings.get_setting", side_effect=_get_setting):
+        with pytest.raises(ValueError, match="sensitive directory"):
+            _resolve_tool_path(str(target))
+
+
+def test_workspace_roots_reject_home_root():
+    """The user's home directory is too broad to accept as a workspace root."""
+    from src.tool_execution import _resolve_tool_path
+    home = os.path.expanduser("~")
+    target = os.path.join(home, "notes.txt")
+
+    def _get_setting(name):
+        if name == "tool_path_workspace_roots":
+            return [home]
+        if name == "tool_path_extra_roots":
+            return []
+        return []
+
+    with patch("src.settings.get_setting", side_effect=_get_setting):
+        with pytest.raises(ValueError, match="outside the allowed roots"):
+            _resolve_tool_path(target)
 
 
 # ── Integration: dispatch-level tests ────────────────────────────────

@@ -1,0 +1,37 @@
+{
+  "name": "@odysseus/desktop",
+  "version": "0.0.0",
+  "private": true,
+  "main": ".webpack/main",
+  "scripts": {
+    "make": "electron-forge make",
+    "package": "pnpm --filter @odysseus/agentd build && electron-forge package",
+    "start": "pnpm --filter @odysseus/agentd build && electron-forge start",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@odysseus/runtime-protocol": "workspace:*",
+    "@odysseus/runtime-rpc": "workspace:*",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "^7.8.1",
+    "@electron-forge/maker-deb": "^7.8.1",
+    "@electron-forge/maker-rpm": "^7.8.1",
+    "@electron-forge/maker-squirrel": "^7.8.1",
+    "@electron-forge/maker-zip": "^7.8.1",
+    "@electron-forge/plugin-webpack": "^7.8.1",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vercel/webpack-asset-relocator-loader": "^1.7.4",
+    "css-loader": "^7.1.2",
+    "electron": "^43.4.1",
+    "node-loader": "^2.1.0",
+    "style-loader": "^4.0.0",
+    "ts-loader": "^9.5.2",
+    "webpack": "^5.101.0",
+    "webpack-cli": "^6.0.1"
+  }
+}

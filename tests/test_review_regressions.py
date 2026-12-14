@@ -451,6 +451,21 @@ async def test_public_agent_policy_blocks_sensitive_tools(monkeypatch):
         assert "restricted to admin users" in result["error"]
 
 
+@pytest.mark.asyncio
+async def test_disabled_tool_returns_clear_reason():
+    from src.tool_execution import execute_tool_block
+
+    desc, result = await execute_tool_block(
+        SimpleNamespace(tool_type="bash", content="echo TEST123"),
+        disabled_tools={"bash"},
+        owner="admin",
+    )
+
+    assert desc == "bash: BLOCKED"
+    assert result["exit_code"] == 1
+    assert "disabled by user" in result["error"]
+
+
 def test_public_agent_policy_hides_sensitive_tools(monkeypatch):
     auth_mod = _install_core_auth_stub(monkeypatch)
     from src.tool_security import blocked_tools_for_owner

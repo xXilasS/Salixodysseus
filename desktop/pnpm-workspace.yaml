@@ -1,0 +1,10 @@
+packages:
+  - apps/*
+  - packages/*
+nodeLinker: hoisted
+strictPeerDependencies: true
+blockExoticSubdeps: false
+allowBuilds:
+  electron-winstaller: true
+  esbuild: true
+  node-pty: true

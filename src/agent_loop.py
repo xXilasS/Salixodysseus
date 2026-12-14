@@ -390,17 +390,25 @@ def _assemble_prompt(tool_names: set, disabled_tools: set = None, compact: bool 
     """Build the system prompt with only the specified tools included."""
     disabled = disabled_tools or set()
     included = tool_names - disabled
+    available_list = ", ".join(sorted(included)) if included else "none"
+    disabled_list = ", ".join(sorted(disabled)) if disabled else "none"
+    availability_block = (
+        "## Tool Availability\n"
+        f"- Enabled tools this turn: {available_list}\n"
+        f"- Disabled tools this turn: {disabled_list}\n"
+        "- If a tool is disabled or missing this turn, say that plainly instead of claiming you never had tool access.\n"
+        "- Do not retry the same tool call in the same response."
+    )
 
     if compact:
-        tool_list = ", ".join(sorted(included)) if included else "none"
         parts = [
             "You are an AI assistant with tool access.",
-            f"Available tools: {tool_list}.",
+            availability_block,
             _API_AGENT_RULES,
         ]
         return "\n\n".join(parts)
 
-    parts = [_AGENT_PREAMBLE]
+    parts = [_AGENT_PREAMBLE, availability_block]
 
     # Collect full-block tool sections (with examples)
     full_blocks = []
@@ -512,6 +520,76 @@ def _extract_last_user_message(messages: List[Dict]) -> str:
                 content = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
             return content
     return ""
+
+
+_RAW_OUTPUT_ONLY_PATTERNS = (
+    "return only raw output",
+    "return only the raw output",
+    "return only raw file output",
+    "return only the file contents",
+    "return only the file content",
+    "only the file contents",
+    "only the file content",
+    "return only the output",
+)
+
+
+def _parse_raw_output_request(user_text: str) -> Dict[str, Optional[int]]:
+    """Detect explicit "just give me the tool output" instructions.
+
+    This is intentionally narrow: it should only fire when the user is clearly
+    asking for the tool result verbatim, with no summary/rewrite pass.
+    """
+    text = (user_text or "").strip().lower()
+    line_limit = None
+    m = re.search(r"\bfirst\s+(\d+)\s+lines?\b", text)
+    if m:
+        try:
+            line_limit = max(1, int(m.group(1)))
+        except ValueError:
+            line_limit = None
+    wants_raw = any(p in text for p in _RAW_OUTPUT_ONLY_PATTERNS)
+    if not wants_raw and "do not explain" in text and ("do not repeat" in text or "return only" in text):
+        wants_raw = True
+    return {"raw_only": wants_raw, "line_limit": line_limit}
+
+
+def _build_raw_tool_passthrough(
+    user_text: str,
+    executed_tools: list,
+) -> Optional[str]:
+    """Return a direct tool-result reply when the user explicitly asked for it.
+
+    This bypasses a second model synthesis round, which prevents stale prior
+    tool failures, repeated echoes of the same output, and accidental
+    `create_document` auto-conversion from large echoed code/file blocks.
+    """
+    request = _parse_raw_output_request(user_text)
+    if not request["raw_only"] or len(executed_tools) != 1:
+        return None
+
+    block, result = executed_tools[0]
+    if getattr(block, "tool_type", "") not in {"read_file", "bash", "python"}:
+        return None
+
+    text = None
+    if "output" in result:
+        text = result.get("output") or ""
+    elif "stdout" in result or "stderr" in result:
+        stdout = result.get("stdout") or ""
+        stderr = result.get("stderr") or ""
+        text = stdout or stderr or result.get("error") or ""
+    elif "error" in result:
+        text = result.get("error") or ""
+    if text is None:
+        return None
+
+    line_limit = request["line_limit"]
+    if line_limit:
+        lines = text.splitlines()
+        text = "\n".join(lines[:line_limit])
+
+    return text.rstrip("\n")
 
 
 def _recent_context_for_retrieval(messages: List[Dict], max_user: int = 3, max_chars: int = 600) -> str:
@@ -1089,6 +1167,37 @@ def _resolve_tool_blocks(round_response: str, native_tool_calls: list, round_num
     return tool_blocks, used_native
 
 
+def _dedupe_tool_blocks(tool_blocks: list, round_num: int):
+    """Drop exact duplicate tool calls within a single model round.
+
+    Some providers occasionally emit the same tool call multiple times in one
+    response chunk sequence. Executing exact duplicates multiplies output in the
+    UI and makes the model look inconsistent even though the tool itself worked.
+    Keep the first occurrence only; cross-round retry handling remains unchanged.
+    """
+    seen = set()
+    unique = []
+    dropped = []
+    for block in tool_blocks:
+        sig = (
+            getattr(block, "tool_type", ""),
+            (getattr(block, "content", "") or "").strip(),
+        )
+        if sig in seen:
+            dropped.append(sig)
+            continue
+        seen.add(sig)
+        unique.append(block)
+    if dropped:
+        logger.warning(
+            "Agent round %s: dropped %s duplicate tool call(s): %s",
+            round_num,
+            len(dropped),
+            [f"{tool}:{content[:80]}" for tool, content in dropped],
+        )
+    return unique
+
+
 def _append_tool_results(
     messages: List[Dict],
     round_response: str,
@@ -1660,7 +1769,16 @@ async def stream_agent_loop(
         agent_stream_timeout = int(get_setting("agent_stream_timeout_seconds", 300) or 300)
 
         _tool_names_sent = [t.get("function", {}).get("name") for t in (all_tool_schemas or []) if t.get("function")]
-        logger.info(f"[agent-debug] round={round_num} model={model} _is_api_model={_is_api_model} tools_sent={len(_tool_names_sent)} tool_names={_tool_names_sent[:15]} relevant_tools={sorted(_relevant_tools)[:15] if _relevant_tools else 'ALL'}")
+        logger.info(
+            "[agent-debug] round=%s model=%s api_tool_mode=%s tools_sent=%s tool_names=%s relevant_tools=%s disabled_tools=%s",
+            round_num,
+            model,
+            _is_api_model,
+            len(_tool_names_sent),
+            _tool_names_sent[:15],
+            sorted(_relevant_tools)[:15] if _relevant_tools else "ALL",
+            sorted(disabled_tools)[:15] if disabled_tools else [],
+        )
 
         # Primary target + any configured fallback models. stream_llm_with_fallback
         # only switches on a pre-content failure, so streamed output is never
@@ -1822,6 +1940,7 @@ async def stream_agent_loop(
             # Intercept [DONE] — don't forward until all rounds finish
 
         tool_blocks, used_native = _resolve_tool_blocks(round_response, native_tool_calls, round_num)
+        tool_blocks = _dedupe_tool_blocks(tool_blocks, round_num)
 
         # Force-answer round: we told the model to STOP calling tools and
         # answer. If it ignored that and emitted a (possibly DSML) tool
@@ -2037,6 +2156,7 @@ async def stream_agent_loop(
         # Execute each tool block
         tool_results = []
         tool_result_texts = []  # plain text for native tool role messages
+        executed_tools = []
         budget_hit = False
         for i, block in enumerate(tool_blocks):
             # --- Tool budget check ---
@@ -2236,12 +2356,27 @@ async def stream_agent_loop(
             if block.tool_type in _VERIFIER_EFFECTFUL_TOOLS:
                 _effectful_used = True
 
+            executed_tools.append((block, result))
             formatted = format_tool_result(desc, result)
             tool_results.append(formatted)
             tool_result_texts.append(formatted)
 
         # If budget was hit, stop the loop
         if budget_hit:
+            break
+
+        raw_passthrough = _build_raw_tool_passthrough(_last_user, executed_tools)
+        if raw_passthrough is not None:
+            logger.info(
+                "[agent] round %s: returning raw passthrough for %s",
+                round_num,
+                executed_tools[0][0].tool_type if executed_tools else "?",
+            )
+            if raw_passthrough:
+                yield f'data: {json.dumps({"delta": raw_passthrough})}\n\n'
+                full_response += raw_passthrough
+            messages.append({"role": "assistant", "content": raw_passthrough})
+            round_texts.append(raw_passthrough)
             break
 
         # Feed results back to LLM for next round

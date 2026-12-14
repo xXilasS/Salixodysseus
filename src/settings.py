@@ -6,6 +6,7 @@ All modules should import from here instead of accessing files directly.
 """
 
 import json
+import os
 import time
 import logging
 from typing import Any
@@ -105,6 +106,12 @@ DEFAULT_SETTINGS = {
     # `compute_input_token_budget` in src/context_budget.py.
     "agent_input_token_hard_max": 200_000,
     "agent_stream_timeout_seconds": 300,
+    # Explicit workspace roots that read_file / write_file may access.
+    # These are validated server-side to reject broad roots such as the
+    # filesystem root, drive roots, or the user's home directory. Use this
+    # for project folders like "C:\\Users\\name\\Company" without granting
+    # whole-disk access.
+    "tool_path_workspace_roots": [],
     # Extra directory roots that read_file / write_file may access, in
     # addition to the built-in project data/ and system temp dirs. Each
     # entry is an absolute path. Sensitive subpaths (.ssh, .gnupg, shell
@@ -198,6 +205,80 @@ def save_settings(settings: dict):
     from core.atomic_io import atomic_write_json
     atomic_write_json(SETTINGS_FILE, settings, indent=2)
     _invalidate_caches()
+
+
+def _is_overbroad_tool_root(resolved: str) -> bool:
+    """Reject roots that are too broad to be safe as workspace roots."""
+    if not resolved:
+        return True
+
+    if resolved == os.path.realpath(os.sep):
+        return True
+
+    drive, tail = os.path.splitdrive(resolved)
+    if drive and tail in ("\\", "/"):
+        return True
+
+    home = os.path.realpath(os.path.expanduser("~"))
+    try:
+        if os.path.commonpath([home, resolved]) == resolved:
+            return True
+    except ValueError:
+        pass
+
+    return False
+
+
+def normalize_tool_root_list(
+    value: Any,
+    *,
+    setting_name: str,
+    reject_overbroad: bool = False,
+) -> list[str]:
+    """Validate and normalize a list of filesystem roots."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{setting_name} must be a list of absolute directory paths")
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_root in value:
+        if raw_root is None or not str(raw_root).strip():
+            continue
+        expanded = os.path.expanduser(str(raw_root).strip())
+        if not os.path.isabs(expanded):
+            raise ValueError(f"{setting_name} entries must be absolute paths")
+        try:
+            resolved = os.path.realpath(expanded)
+        except OSError:
+            raise ValueError(f"{setting_name} entry could not be resolved: {raw_root}") from None
+        if not os.path.isdir(resolved):
+            raise ValueError(f"{setting_name} entry is not an existing directory: {resolved}")
+        if reject_overbroad and _is_overbroad_tool_root(resolved):
+            raise ValueError(
+                f"{setting_name} entry is too broad: {resolved}. "
+                "Use a project/workspace directory, not a drive root, filesystem root, or home directory."
+            )
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        out.append(resolved)
+    return out
+
+
+def validate_settings_patch(patch: dict) -> dict:
+    """Validate and normalize admin-submitted settings updates."""
+    if not isinstance(patch, dict):
+        raise ValueError("settings patch must be an object")
+    out = dict(patch)
+    if "tool_path_workspace_roots" in out:
+        out["tool_path_workspace_roots"] = normalize_tool_root_list(
+            out["tool_path_workspace_roots"],
+            setting_name="tool_path_workspace_roots",
+            reject_overbroad=True,
+        )
+    return out
 
 
 def get_setting(key: str, default: Any = None) -> Any:

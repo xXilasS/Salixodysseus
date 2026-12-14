@@ -1,0 +1,21 @@
+{
+  "name": "@odysseus/agentd",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --format=cjs --target=node24 --external:node-pty --outfile=dist/agentd.cjs --sourcemap && esbuild src/pty-host.ts --bundle --platform=node --format=cjs --target=node24 --external:node-pty --outfile=dist/pty-host.cjs --sourcemap && node scripts/stage-native-dependencies.mjs",
+    "dev": "tsx src/index.ts",
+    "test": "pnpm run build && vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@odysseus/provider-codex": "workspace:*",
+    "@odysseus/provider-fake": "workspace:*",
+    "@odysseus/runtime-core": "workspace:*",
+    "@odysseus/runtime-db": "workspace:*",
+    "@odysseus/runtime-protocol": "workspace:*",
+    "@odysseus/runtime-rpc": "workspace:*",
+    "node-pty": "1.2.0-beta.15"
+  }
+}
